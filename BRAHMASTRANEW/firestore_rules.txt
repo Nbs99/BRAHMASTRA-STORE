@@ -1,0 +1,205 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =====================================================
+    // 1. GLOBAL HELPER FUNCTIONS
+    // =====================================================
+
+    // Master Admin — email se check (DB manipulation se hack nahi ho sakta)
+    function isMasterAdmin() {
+      return request.auth != null &&
+             request.auth.token.email == 'namanraghuvansi@gmail.com';
+    }
+
+    // Role-based Admin — Firestore document se check (future sub-admins ke liye)
+    function isRoleAdmin() {
+      return request.auth != null &&
+             exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+             get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    // Koi bhi admin hai — master ya role-based dono
+    function isAdmin() {
+      return isMasterAdmin() || isRoleAdmin();
+    }
+
+    // Logged-in check
+    function isLoggedIn() {
+      return request.auth != null;
+    }
+
+    // Apna hi document hai
+    function isOwner(uid) {
+      return isLoggedIn() && request.auth.uid == uid;
+    }
+
+    // Banned nahi hai — exists() check pehle karo crash avoid karne ke liye
+    function isNotBanned() {
+      return isLoggedIn() &&
+             (!exists(/databases/$(database)/documents/users/$(request.auth.uid)) ||
+              get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isBanned != true);
+    }
+
+    // =====================================================
+    // 2. ADMIN CATCH-ALL (Highest Priority)
+    // Admin ko poore database ka full access — kisi bhi rule se upar
+    // =====================================================
+    match /{document=**} {
+      allow read, write: if isAdmin();
+    }
+
+    // =====================================================
+    // 3. PUBLIC DATA — Koi bhi padh sakta hai (login ke bina bhi)
+    // =====================================================
+
+    match /games/{gameId} {
+      allow read: if true;
+      // Write: Catch-All se admin handle karega
+    }
+
+    match /upcoming/{upcomingId} {
+      allow read: if true;
+    }
+
+    match /settings/{settingId} {
+      allow read: if true;
+    }
+
+    match /reviews/{reviewId} {
+      allow read: if true;
+      // Write: Sirf admin (Catch-All se)
+    }
+
+    // =====================================================
+    // 4. USERS — Anti-Hack Protection
+    // =====================================================
+    match /users/{userId} {
+
+      // READ: Apna profile ya admin
+      allow read: if isOwner(userId) || isAdmin();
+
+      // CREATE: Sirf apna account, role 'user' hi ho, wallet 0 se shuru
+      allow create: if isOwner(userId)
+        && request.resource.data.role == 'user'
+        && request.resource.data.walletBalance == 0
+        && request.resource.data.loyaltyPoints == 0
+        && request.resource.data.isBanned != true;
+
+      // UPDATE: 
+      // - User SIRF username update kar sakta hai
+      // - Wallet, role, points, ban — kuch bhi khud nahi badal sakta (anti-hack)
+      // - Banned user kuch bhi update nahi kar sakta
+      allow update: if isOwner(userId)
+        && isNotBanned()
+        && !request.resource.data.diff(resource.data)
+            .affectedKeys()
+            .hasAny([
+              'walletBalance',
+              'role',
+              'loyaltyPoints',
+              'referrals',
+              'referralEarned',
+              'isBanned',
+              'level'
+            ]);
+
+      // DELETE: Sirf admin (Catch-All se)
+    }
+
+    // =====================================================
+    // 5. ORDERS
+    // =====================================================
+    match /orders/{orderId} {
+
+      // READ: Apne orders ya admin
+      allow read: if isLoggedIn() &&
+                  (resource.data.uid == request.auth.uid || isAdmin());
+
+      // CREATE: Logged-in, banned nahi, sirf apna UID, status Pending hi ho
+      allow create: if isLoggedIn()
+        && isNotBanned()
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.status == 'Pending';
+
+      // UPDATE/DELETE: Sirf admin (Catch-All se)
+    }
+
+    // =====================================================
+    // 6. SHARED ACCESS — Group Buy Slots
+    // =====================================================
+    match /shared_access/{gameId} {
+
+      // READ: Koi bhi dekh sakta hai
+      allow read: if true;
+
+      // CREATE: Logged-in user (pehli baar slot doc banana)
+      allow create: if isLoggedIn() && isNotBanned();
+
+      // UPDATE: User SIRF 'requestedSlots' field update kar sakta hai
+      // Baki sab fields (slots array approved/pending) sirf admin badal sakta hai
+      allow update: if isLoggedIn()
+        && isNotBanned()
+        && request.resource.data.diff(resource.data)
+            .affectedKeys()
+            .hasOnly(['requestedSlots']);
+
+      // DELETE: Sirf admin (Catch-All se)
+    }
+
+    // =====================================================
+    // 7. ADMIN SLOT REQUESTS
+    // =====================================================
+    match /admin_slot_requests/{requestId} {
+
+      // READ: Apni request ya admin
+      allow read: if isLoggedIn() &&
+                  (resource.data.uid == request.auth.uid || isAdmin());
+
+      // CREATE: Logged-in, banned nahi, sirf apna UID, status Pending
+      allow create: if isLoggedIn()
+        && isNotBanned()
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.status == 'Pending';
+
+      // UPDATE/DELETE: Sirf admin (Catch-All se)
+    }
+
+    // =====================================================
+    // 8. PROMO CODES
+    // =====================================================
+    match /promo_codes/{codeId} {
+
+      // READ: Sirf logged-in users (public nahi — code leak na ho)
+      allow read: if isLoggedIn();
+
+      // WRITE: Sirf admin (Catch-All se)
+    }
+
+    // =====================================================
+    // 9. WALLET LOG — Transaction history
+    // =====================================================
+    match /wallet_log/{logId} {
+
+      // READ: Apna log ya admin
+      allow read: if isLoggedIn() &&
+                  (resource.data.uid == request.auth.uid || isAdmin());
+
+      // WRITE: Sirf admin (Catch-All se) — user khud log nahi bana sakta
+    }
+
+    // =====================================================
+    // 10. NOTIFICATIONS
+    // =====================================================
+    match /notifications/{notifId} {
+
+      // READ: Apni notifications
+      allow read: if isLoggedIn() &&
+                  resource.data.uid == request.auth.uid;
+
+      // WRITE: Sirf admin (Catch-All se)
+    }
+
+  }
+}
